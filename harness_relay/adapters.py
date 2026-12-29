@@ -39,6 +39,10 @@ class HarnessSpec:
     model: str = ""          # api only; overridable via <NAME>_MODEL env
     api_key_env: str = ""    # api only; NAME of env var holding the key.
                              # The key value itself is never stored/logged.
+    credential: str = ""     # api only; Muse Secure Vault connection name
+                             # (e.g. "custom.scnet"). When set, auth goes
+                             # through a dynamic_credentials surrogate and
+                             # no key ever touches env/files/logs.
 
 
 DEFAULT_SPECS: dict[str, HarnessSpec] = {
@@ -80,9 +84,18 @@ API_SPECS: dict[str, HarnessSpec] = {
         name="scnet-glm", vendor="zhipu", binary="", template="",
         kind="api", base_url="https://api.scnet.cn/api/llm/v1",
         model="GLM-5.3-Flash", api_key_env="SCNET_API_KEY",
+        credential="custom.scnet",
         cost=0.1, quota=1000,
         mock_skill={"coding": 0.85, "review": 0.84, "research": 0.86,
                     "writing": 0.88, "quick": 0.93, "default": 0.86}),
+    "scnet-deepseek": HarnessSpec(
+        name="scnet-deepseek", vendor="deepseek", binary="", template="",
+        kind="api", base_url="https://api.scnet.cn/api/llm/v1",
+        model="DeepSeek-V4.1-Flash", api_key_env="SCNET_API_KEY",
+        credential="custom.scnet",
+        cost=0.1, quota=1000,
+        mock_skill={"coding": 0.86, "review": 0.82, "research": 0.84,
+                    "writing": 0.85, "quick": 0.94, "default": 0.85}),
     "amd-deepseek": HarnessSpec(
         name="amd-deepseek", vendor="deepseek", binary="", template="",
         kind="api", base_url="https://developer.amd.com.cn/radeon/api/v1",
@@ -162,8 +175,28 @@ class Adapter:
 
     def available(self) -> bool:
         if self.spec.kind == "api":
-            return bool(self.api_key())
+            if self.api_key():
+                return True
+            if self.spec.credential:
+                try:
+                    self._surrogate_entry()
+                    return True
+                except Exception:
+                    return False
+            return False
         return shutil.which(self.spec.binary) is not None
+
+    def _surrogate_entry(self):
+        """Fetch the hsurr: surrogate entry for the Secure Vault credential.
+
+        Only the surrogate (never the real key) enters this process.
+        """
+        import sys
+        path = "/opt/muse/skills/custom-connector-setup/bin"
+        if path not in sys.path:
+            sys.path.insert(0, path)
+        from dynamic_credentials import dynamic_credential_entry
+        return dynamic_credential_entry(self.spec.credential)
 
     def doctor(self) -> dict:
         info = {"harness": self.name, "vendor": self.vendor,
@@ -224,17 +257,65 @@ class Adapter:
         except urllib.error.HTTPError as exc:
             return exc.code, exc.read().decode("utf-8", "replace")
 
+    def _surrogate_transport(self, url, headers, payload, timeout_s):
+        """POST with a Secure Vault surrogate instead of a raw key.
+
+        SCNet's nginx intermittently 403s (WAF); a curl User-Agent plus
+        bounded backoff retries made live calls reliable in testing.
+        """
+        import sys
+        import urllib.parse
+        path = "/opt/muse/skills/custom-connector-setup/bin"
+        if path not in sys.path:
+            sys.path.insert(0, path)
+        from dynamic_credentials import add_surrogate_to_request
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args):
+                raise RuntimeError("redirect refused, verify the endpoint")
+
+        host = urllib.parse.urlparse(url).hostname or ""
+        last = (0, "")
+        for attempt in range(4):
+            req = urllib.request.Request(
+                url, data=json.dumps(payload).encode("utf-8"),
+                headers={**headers, "Content-Type": "application/json",
+                         "Accept": "application/json",
+                         "User-Agent": "curl/8.5.0"},
+                method="POST")
+            add_surrogate_to_request(req, self.spec.credential,
+                                     allowed_hosts=[host])
+            try:
+                with urllib.request.build_opener(NoRedirect()).open(
+                        req, timeout=timeout_s) as resp:
+                    return resp.status, resp.read().decode("utf-8", "replace")
+            except urllib.error.HTTPError as exc:
+                last = (exc.code, exc.read().decode("utf-8", "replace"))
+                if exc.code != 403 or attempt == 3:
+                    return last
+                time.sleep(5 * (attempt + 1))
+        return last
+
     def _run_api(self, prompt: str, timeout_s: float) -> Result:
         """OpenAI-compatible POST {base_url}/chat/completions."""
         key = self.api_key()
         url = self.base_url() + "/chat/completions"
         payload = {"model": self.model(),
-                   "messages": [{"role": "user", "content": prompt}]}
-        transport = self.transport or self._http_transport
+                   "messages": [{"role": "user", "content": prompt}],
+                   # Reasoning models spend tokens thinking first; too
+                   # small a cap yields empty completions (observed live).
+                   "max_tokens": 2048}
+        if self.transport is not None:
+            transport = self.transport
+        elif not key and self.spec.credential:
+            transport = self._surrogate_transport
+        else:
+            transport = self._http_transport
         start = time.monotonic()
         try:
             status, body = transport(
-                url, {"Authorization": f"Bearer {key}"}, payload, timeout_s)
+                url, {"Authorization": f"Bearer {key}"} if key else {},
+                payload, timeout_s)
         except Exception as exc:  # DNS / TLS / timeout / connection reset
             kind = "timeout" if "timed out" in str(exc).lower() else "exit"
             return Result(self.name, self.vendor, False, "",
@@ -253,10 +334,10 @@ class Adapter:
                           error=f"HTTP {status}: authentication failed "
                                 f"(check {self.spec.api_key_env})",
                           error_kind="auth")
-        if status == 429:
+        if status in (402, 429):
             return Result(self.name, self.vendor, False, "", latency,
                           self.spec.cost, mock=False,
-                          error="HTTP 429: quota / rate limit",
+                          error=f"HTTP {status}: quota / balance / rate limit",
                           error_kind="quota")
         if status != 200:
             detail = self._redact(json.dumps(body)[:300], key)

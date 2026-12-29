@@ -175,9 +175,12 @@ class TestOpenAICompatAdapter(unittest.TestCase):
             self.assertNotIn("test-key-123", r.error)
 
     def test_no_key_falls_back_to_labelled_mock(self):
+        from dataclasses import replace
         from harness_relay.adapters import API_SPECS, Adapter
         os.environ.pop("SCNET_API_KEY", None)
-        adapter = Adapter(API_SPECS["scnet-glm"])
+        # No env key AND no Secure Vault credential => labelled mock.
+        spec = replace(API_SPECS["scnet-glm"], credential="")
+        adapter = Adapter(spec)
         self.assertFalse(adapter.available())
         self.assertFalse(adapter.doctor()["api_key_set"])
         r = adapter.run("hello")
