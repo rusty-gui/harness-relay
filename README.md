@@ -1,7 +1,8 @@
 # harness-relay
 
 **Quota-aware routing across AI agent harnesses.** One interface over
-Claude Code, Codex, Antigravity (`agy`), Gemini CLI, DeepSeek Harness (`dsh`) — and a bandit
+Claude Code, Codex, Antigravity (`agy`), Gemini CLI, DeepSeek Harness (`dsh`),
+plus any OpenAI-compatible API endpoint — and a bandit
 algorithm that *learns* which harness is most reliable / cheapest for each
 task type, enforces cross-vendor write/review separation, and fails over
 automatically when a harness runs out of quota.
@@ -94,17 +95,42 @@ and the reviewer pool additionally excludes the executor's vendor. Because
 state persists, routing measurably shifts toward whichever harness actually
 performs — check with `stats` after a few dozen tasks.
 
+## API harnesses (OpenAI-compatible)
+
+CLI login is not the only way in. Two presets ship as templates —
+bring your own key via environment variable (see `.env.example`);
+keys are read from the environment at call time and never written to
+code, ledger or state:
+
+| preset | base URL | model | key env |
+|---|---|---|---|
+| `scnet-glm` | `https://api.scnet.cn/api/llm/v1` | `GLM-5.3-Flash` | `SCNET_API_KEY` |
+| `amd-deepseek` | `https://developer.amd.com.cn/radeon/api/v1` | `deepseek-chat` (placeholder — confirm in your console) | `AMD_API_KEY` |
+
+```bash
+export SCNET_API_KEY=...        # your key, from your own console
+python -m harness_relay probe   # LIVE-OK / AUTH / NO-KEY per harness
+python -m harness_relay run "fix the parser bug"
+```
+
+Model and base URL are overridable (`SCNET_GLM_MODEL`,
+`AMD_DEEPSEEK_BASE_URL`, …). HTTP 401/403 ⇒ `auth`, 429 ⇒ `quota`;
+both exclude the harness for the session without poisoning the bandit.
+No key ⇒ labelled mock fallback, exactly like a missing CLI.
+
 ## Status / honesty box
 
-v0.2. Pipeline, router (UCB tuned by simulation / Thompson / epsilon),
-quota failover and ledger implemented; 10 unit tests pass. Live templates
+v0.3. Pipeline, router (UCB tuned by simulation / Thompson / epsilon),
+quota failover and ledger implemented; 15 unit tests pass. Published at
+https://github.com/rusty-gui/harness-relay. Live templates
 were integration-probed against real CLIs on 2026-12-29 (claude 2.1.358,
 codex-cli 0.164, agy 1.6.5, gemini 0.74.1, dsh 0.4.0-rc.2): every harness
 was correctly detected and invoked non-interactively, and every one
 failed with an **auth** error because none was logged in on that machine
 — the relay classified them, excluded them for the session, and did not
-poison the bandit. A successful live completion still requires logging
-into at least two harnesses. Findings baked in: stdin must be closed
+poison the bandit. The API adapter path (above) is the current route to
+live completions: it is unit-tested with an injected transport, and a
+successful live run now only needs one API key in the environment. Findings baked in: stdin must be closed
 (codex hangs otherwise), codex needs `--sandbox read-only
 --skip-git-repo-check`, agy waits ~60s for auth (adapter timeout guards),
 deepseek's official harness binary is `dsh --profile headless`.
@@ -112,6 +138,7 @@ deepseek's official harness binary is `dsh --profile headless`.
 ## Roadmap
 
 - [x] Integration-probe live templates per CLI (auth-blocked; see Status)
+- [x] OpenAI-compatible API adapter (env key, auth/quota classification)
 - [ ] Successful live completions on ≥2 harnesses; parse token usage
 - [ ] Contextual bandit (task length / language features)
 - [ ] Parallel fan-out mode (race two harnesses, keep first approved)

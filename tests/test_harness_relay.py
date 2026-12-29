@@ -141,3 +141,62 @@ class TestAuthAndThompson(unittest.TestCase):
         self.assertIn("--sandbox read-only", DEFAULT_SPECS["codex"].template)
         self.assertEqual(DEFAULT_SPECS["deepseek"].binary, "dsh")
         self.assertIn("gemini", DEFAULT_SPECS)
+
+
+class TestOpenAICompatAdapter(unittest.TestCase):
+    """API harnesses via injected transport; no network, no real keys."""
+
+    def _adapter(self, transport, key="test-key-123"):
+        from harness_relay.adapters import API_SPECS, Adapter
+        os.environ["SCNET_API_KEY"] = key
+        self.addCleanup(os.environ.pop, "SCNET_API_KEY", None)
+        return Adapter(API_SPECS["scnet-glm"], transport=transport)
+
+    def test_live_ok_and_key_only_in_header(self):
+        seen = {}
+        def transport(url, headers, payload, timeout):
+            seen.update(url=url, headers=headers, payload=payload)
+            return 200, {"choices": [{"message": {"content": "ok"}}]}
+        r = self._adapter(transport).run("Reply with exactly: ok")
+        self.assertTrue(r.ok)
+        self.assertFalse(r.mock)
+        self.assertEqual(r.output, "ok")
+        self.assertTrue(seen["url"].endswith("/chat/completions"))
+        self.assertEqual(seen["payload"]["model"], "GLM-5.3-Flash")
+        self.assertEqual(seen["headers"]["Authorization"],
+                         "Bearer " + "test-key-123")
+        self.assertNotIn("test-key-123", r.output + r.error)
+
+    def test_auth_and_quota_classification(self):
+        for status, kind in ((401, "auth"), (403, "auth"), (429, "quota")):
+            r = self._adapter(lambda *a, s=status: (s, {"error": "x"})).run("hi")
+            self.assertFalse(r.ok)
+            self.assertEqual(r.error_kind, kind)
+            self.assertNotIn("test-key-123", r.error)
+
+    def test_no_key_falls_back_to_labelled_mock(self):
+        from harness_relay.adapters import API_SPECS, Adapter
+        os.environ.pop("SCNET_API_KEY", None)
+        adapter = Adapter(API_SPECS["scnet-glm"])
+        self.assertFalse(adapter.available())
+        self.assertFalse(adapter.doctor()["api_key_set"])
+        r = adapter.run("hello")
+        self.assertTrue(r.mock)
+
+    def test_key_redacted_from_server_error(self):
+        def transport(url, headers, payload, timeout):
+            return 500, {"error": "bad key test-key-123 echoed"}
+        r = self._adapter(transport).run("hi")
+        self.assertEqual(r.error_kind, "exit")
+        self.assertNotIn("test-key-123", r.error)
+
+    def test_presets_and_vendor_separation(self):
+        from harness_relay.adapters import ALL_SPECS, API_SPECS
+        self.assertEqual(API_SPECS["scnet-glm"].api_key_env, "SCNET_API_KEY")
+        self.assertEqual(API_SPECS["amd-deepseek"].api_key_env, "AMD_API_KEY")
+        self.assertIn("scnet-glm", ALL_SPECS)
+        # AMD DeepSeek shares vendor with the dsh CLI: never reviews itself.
+        self.assertEqual(ALL_SPECS["amd-deepseek"].vendor,
+                         ALL_SPECS["deepseek"].vendor)
+        self.assertNotEqual(ALL_SPECS["scnet-glm"].vendor,
+                            ALL_SPECS["amd-deepseek"].vendor)

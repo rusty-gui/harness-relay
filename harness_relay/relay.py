@@ -43,9 +43,9 @@ class Relay:
         self.router.consume_quota(harness)
         result = adapter.run(prompt, task_type=task_type,
                              timeout_s=self.timeout_s)
-        if getattr(result, "error_kind", "") == "auth":
-            # Not logged in says nothing about harness quality: do not
-            # poison the bandit, and exclude it for this session.
+        if getattr(result, "error_kind", "") in ("auth", "quota"):
+            # Not logged in / out of quota says nothing about harness
+            # quality: do not poison the bandit, exclude for this session.
             self.unavailable.add(harness)
             r = 0.0
         else:

@@ -3,3 +3,4 @@ __pycache__/
 .harness-relay/
 router-state.json
 ledger.jsonl
+.env

@@ -6,7 +6,7 @@ import json
 import os
 import sys
 
-from .adapters import DEFAULT_SPECS, build_adapters
+from .adapters import ALL_SPECS, build_adapters
 from .ledger import Ledger
 from .relay import Relay
 from .router import Router
@@ -23,10 +23,17 @@ def cmd_doctor(args) -> int:
     adapters = build_adapters()
     for adapter in adapters.values():
         info = adapter.doctor()
-        mark = "found" if info["found"] else "MISSING (mock fallback)"
-        print(f"{info['harness']:<12} vendor={info['vendor']:<10} "
-              f"binary={info['binary']:<9} {mark:<22} "
-              f"cmd={info['template']!r} quota={info['quota']}")
+        if info["kind"] == "api":
+            mark = "key set (live)" if info["found"] else \
+                f"NO KEY: set {info['api_key_env']} (mock fallback)"
+            print(f"{info['harness']:<12} vendor={info['vendor']:<10} "
+                  f"api {info['base_url']} model={info['model']} "
+                  f"{mark} quota={info['quota']}")
+        else:
+            mark = "found" if info["found"] else "MISSING (mock fallback)"
+            print(f"{info['harness']:<12} vendor={info['vendor']:<10} "
+                  f"binary={info['binary']:<9} {mark:<22} "
+                  f"cmd={info['template']!r} quota={info['quota']}")
     return 0
 
 
@@ -35,7 +42,10 @@ def cmd_probe(args) -> int:
     adapters = build_adapters(mock=args.mock)
     for adapter in adapters.values():
         if not args.mock and not adapter.available():
-            print(f"{adapter.name:<12} MISSING (not installed)")
+            why = (f"NO-KEY (set {adapter.spec.api_key_env})"
+                   if adapter.spec.kind == "api"
+                   else "MISSING (not installed)")
+            print(f"{adapter.name:<12} {why}")
             continue
         r = adapter.run("Reply with exactly: ok", task_type="quick",
                         timeout_s=args.timeout)
@@ -49,7 +59,7 @@ def cmd_probe(args) -> int:
 def cmd_run(args) -> int:
     state_path, ledger_path = _paths(args.state_dir)
     adapters = build_adapters(mock=args.mock, seed=args.seed)
-    router = Router(DEFAULT_SPECS, state_path=state_path,
+    router = Router(ALL_SPECS, state_path=state_path,
                     policy=args.policy, seed=args.seed)
     relay = Relay(adapters, router, Ledger(ledger_path),
                   max_attempts=args.max_attempts,
@@ -78,7 +88,7 @@ def cmd_stats(args) -> int:
               f"mean_latency={row['mean_latency_s']:.3f}s "
               f"cost={row['total_cost']:.2f} "
               f"mock_calls={row['mock_calls']}")
-    router = Router(DEFAULT_SPECS, state_path=state_path)
+    router = Router(ALL_SPECS, state_path=state_path)
     print("\nbandit arms (task_type / harness / n / mean_reward / quota_left):")
     for row in router.table():
         if row["n"]:
