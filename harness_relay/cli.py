@@ -30,6 +30,22 @@ def cmd_doctor(args) -> int:
     return 0
 
 
+def cmd_probe(args) -> int:
+    """Call every harness once with a trivial prompt; report live/auth/mock."""
+    adapters = build_adapters(mock=args.mock)
+    for adapter in adapters.values():
+        if not args.mock and not adapter.available():
+            print(f"{adapter.name:<12} MISSING (not installed)")
+            continue
+        r = adapter.run("Reply with exactly: ok", task_type="quick",
+                        timeout_s=args.timeout)
+        state = "MOCK" if r.mock else ("LIVE-OK" if r.ok else
+                                       (r.error_kind or "FAIL").upper())
+        print(f"{adapter.name:<12} {state:<8} {r.latency_s:6.2f}s "
+              f"{(r.output or r.error)[:70]!r}")
+    return 0
+
+
 def cmd_run(args) -> int:
     state_path, ledger_path = _paths(args.state_dir)
     adapters = build_adapters(mock=args.mock, seed=args.seed)
@@ -100,6 +116,12 @@ def main(argv: list[str] | None = None) -> int:
 
     doctor = sub.add_parser("doctor", help="detect installed harness CLIs")
     doctor.set_defaults(func=cmd_doctor)
+
+    probe = sub.add_parser("probe",
+                           help="one trivial live call per harness")
+    probe.add_argument("--mock", action="store_true")
+    probe.add_argument("--timeout", type=float, default=45.0)
+    probe.set_defaults(func=cmd_probe)
 
     args = parser.parse_args(argv)
     return args.func(args)
