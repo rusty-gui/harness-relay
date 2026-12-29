@@ -1,7 +1,7 @@
 # harness-relay
 
 **Quota-aware routing across AI agent harnesses.** One interface over
-Claude Code, Codex, Antigravity (`agy`), DeepSeek CLI — and a bandit
+Claude Code, Codex, Antigravity (`agy`), Gemini CLI, DeepSeek Harness (`dsh`) — and a bandit
 algorithm that *learns* which harness is most reliable / cheapest for each
 task type, enforces cross-vendor write/review separation, and fails over
 automatically when a harness runs out of quota.
@@ -96,16 +96,23 @@ performs — check with `stats` after a few dozen tasks.
 
 ## Status / honesty box
 
-v0.1. The pipeline, router, quota failover and ledger are implemented and
-tested end-to-end in **mock mode**. Live command templates
-(`claude -p`, `codex exec`, `agy -p`, `deepseek chat`) follow each CLI's
-documented non-interactive form but have **not** been integration-tested
-against every real CLI yet — override templates via environment variables
-if your versions differ, and please report what breaks.
+v0.2. Pipeline, router (UCB tuned by simulation / Thompson / epsilon),
+quota failover and ledger implemented; 10 unit tests pass. Live templates
+were integration-probed against real CLIs on 2026-12-29 (claude 2.1.358,
+codex-cli 0.164, agy 1.6.5, gemini 0.74.1, dsh 0.4.0-rc.2): every harness
+was correctly detected and invoked non-interactively, and every one
+failed with an **auth** error because none was logged in on that machine
+— the relay classified them, excluded them for the session, and did not
+poison the bandit. A successful live completion still requires logging
+into at least two harnesses. Findings baked in: stdin must be closed
+(codex hangs otherwise), codex needs `--sandbox read-only
+--skip-git-repo-check`, agy waits ~60s for auth (adapter timeout guards),
+deepseek's official harness binary is `dsh --profile headless`.
 
 ## Roadmap
 
-- [ ] Integration-test live templates per CLI; parse token usage for real cost
+- [x] Integration-probe live templates per CLI (auth-blocked; see Status)
+- [ ] Successful live completions on ≥2 harnesses; parse token usage
 - [ ] Contextual bandit (task length / language features)
 - [ ] Parallel fan-out mode (race two harnesses, keep first approved)
 - [ ] MCP server front-end so any harness can call the relay

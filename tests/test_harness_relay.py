@@ -38,6 +38,7 @@ class TestBanditLearning(unittest.TestCase):
             router.record("coding", "claude", False, 1.0, 1.0)
             router.record("coding", "antigravity", True, 300.0, 0.7)
             router.record("coding", "deepseek", True, 300.0, 0.25)
+            router.record("coding", "gemini", True, 300.0, 0.7)
         picks = [router.select("coding") for _ in range(20)]
         self.assertGreater(picks.count("codex"), 15)
 
@@ -66,7 +67,7 @@ class TestQuotaFailover(unittest.TestCase):
         router = Router(specs, clock=lambda: now[0])
         for _ in range(50):  # make claude the favourite
             router.record("coding", "claude", True, 0.1, 0.1)
-            for other in ("codex", "antigravity", "deepseek"):
+            for other in ("codex", "antigravity", "deepseek", "gemini"):
                 router.record("coding", other, False, 0.1, 0.1)
         self.assertEqual(router.select("coding"), "claude")
         router.consume_quota("claude")
@@ -106,7 +107,7 @@ class TestRelayPipeline(unittest.TestCase):
             relay, router, _ = make_relay(tmp, seed=5, specs=specs)
             for _ in range(50):  # router loves claude for coding
                 router.record("coding", "claude", True, 0.1, 0.1)
-                for other in ("codex", "antigravity", "deepseek"):
+                for other in ("codex", "antigravity", "deepseek", "gemini"):
                     router.record("coding", other, False, 0.1, 0.1)
             outcome = relay.run("implement the parser fix")
             executors = [h["executor"] for h in outcome.history
@@ -117,3 +118,26 @@ class TestRelayPipeline(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAuthAndThompson(unittest.TestCase):
+    def test_auth_error_classification(self):
+        from harness_relay.adapters import classify_error
+        self.assertEqual(classify_error("Not logged in · Please run /login"), "auth")
+        self.assertEqual(classify_error("401 Unauthorized"), "auth")
+        self.assertEqual(classify_error("Authentication required"), "auth")
+        self.assertEqual(classify_error("segfault"), "exit")
+
+    def test_thompson_learns(self):
+        router = Router(DEFAULT_SPECS, policy="thompson", seed=0)
+        for _ in range(40):
+            router.record("coding", "codex", True, 1.0, 0.9)
+            for other in ("claude", "antigravity", "deepseek", "gemini"):
+                router.record("coding", other, False, 1.0, 1.0)
+        picks = [router.select("coding") for _ in range(30)]
+        self.assertGreater(picks.count("codex"), 20)
+
+    def test_live_templates(self):
+        self.assertIn("--sandbox read-only", DEFAULT_SPECS["codex"].template)
+        self.assertEqual(DEFAULT_SPECS["deepseek"].binary, "dsh")
+        self.assertIn("gemini", DEFAULT_SPECS)

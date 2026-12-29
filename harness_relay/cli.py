@@ -36,7 +36,8 @@ def cmd_run(args) -> int:
     router = Router(DEFAULT_SPECS, state_path=state_path,
                     policy=args.policy, seed=args.seed)
     relay = Relay(adapters, router, Ledger(ledger_path),
-                  max_attempts=args.max_attempts)
+                  max_attempts=args.max_attempts,
+                  timeout_s=args.timeout)
     outcome = relay.run(args.task, task_type=args.type)
     mode = "mock" if args.mock else "live-or-mock-fallback"
     print(f"[{mode}] task_type={outcome.task_type} ok={outcome.ok} "
@@ -87,9 +88,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--mock", action="store_true",
                      help="force mock adapters (no real CLI calls)")
     run.add_argument("--policy", default="ucb",
-                     choices=["ucb", "epsilon"])
+                     choices=["ucb", "epsilon", "thompson"])
     run.add_argument("--seed", type=int, default=0)
     run.add_argument("--max-attempts", type=int, default=3)
+    run.add_argument("--timeout", type=float, default=600.0,
+                     help="per-call timeout seconds")
     run.set_defaults(func=cmd_run)
 
     stats = sub.add_parser("stats", help="win rates + bandit state")

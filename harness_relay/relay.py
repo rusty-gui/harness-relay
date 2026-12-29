@@ -35,6 +35,7 @@ class Relay:
         self.ledger = ledger
         self.max_attempts = max_attempts
         self.timeout_s = timeout_s
+        self.unavailable: set = set()  # auth-failed this session
 
     def _call(self, harness: str, prompt: str, task_type: str,
               role: str) -> object:
@@ -42,14 +43,21 @@ class Relay:
         self.router.consume_quota(harness)
         result = adapter.run(prompt, task_type=task_type,
                              timeout_s=self.timeout_s)
-        r = self.router.record(task_type, harness, result.ok,
-                               result.latency_s, result.cost)
+        if getattr(result, "error_kind", "") == "auth":
+            # Not logged in says nothing about harness quality: do not
+            # poison the bandit, and exclude it for this session.
+            self.unavailable.add(harness)
+            r = 0.0
+        else:
+            r = self.router.record(task_type, harness, result.ok,
+                                   result.latency_s, result.cost)
         self.ledger.append({
             "kind": "call", "role": role, "task_type": task_type,
             "harness": harness, "vendor": result.vendor,
             "ok": result.ok, "latency_s": round(result.latency_s, 4),
             "cost": result.cost, "reward": round(r, 4),
             "mock": result.mock, "error": result.error,
+            "error_kind": getattr(result, "error_kind", ""),
         })
         return result
 
@@ -59,8 +67,8 @@ class Relay:
         tried: set = set()
         for attempt in range(1, self.max_attempts + 1):
             outcome.attempts = attempt
-            executor = self.router.select(task_type,
-                                          exclude_harnesses=tried)
+            executor = self.router.select(
+                task_type, exclude_harnesses=tried | self.unavailable)
             if executor is None:
                 outcome.history.append(
                     {"attempt": attempt, "error": "no harness available "
@@ -76,7 +84,8 @@ class Relay:
                 continue
             # Cross-vendor review: different vendor is mandatory.
             reviewer = self.router.select(
-                "review", exclude_vendors={self.adapters[executor].vendor})
+                "review", exclude_vendors={self.adapters[executor].vendor},
+                exclude_harnesses=self.unavailable)
             if reviewer is None:
                 outcome.history.append(
                     {"attempt": attempt,

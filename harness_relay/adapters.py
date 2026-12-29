@@ -41,7 +41,7 @@ DEFAULT_SPECS: dict[str, HarnessSpec] = {
                     "writing": 0.93, "quick": 0.88, "default": 0.90}),
     "codex": HarnessSpec(
         name="codex", vendor="openai", binary="codex",
-        template="codex exec {prompt}", cost=0.9, quota=100,
+        template="codex exec --sandbox read-only --skip-git-repo-check {prompt}", cost=0.9, quota=100,
         mock_skill={"coding": 0.93, "review": 0.88, "research": 0.85,
                     "writing": 0.86, "quick": 0.92, "default": 0.89}),
     "antigravity": HarnessSpec(
@@ -49,9 +49,15 @@ DEFAULT_SPECS: dict[str, HarnessSpec] = {
         template="agy -p {prompt}", cost=0.7, quota=60,
         mock_skill={"coding": 0.86, "review": 0.84, "research": 0.91,
                     "writing": 0.85, "quick": 0.90, "default": 0.86}),
+    "gemini": HarnessSpec(
+        name="gemini", vendor="google", binary="gemini",
+        template="gemini --approval-mode plan -p {prompt}", cost=0.7,
+        quota=60,
+        mock_skill={"coding": 0.85, "review": 0.83, "research": 0.90,
+                    "writing": 0.84, "quick": 0.89, "default": 0.85}),
     "deepseek": HarnessSpec(
-        name="deepseek", vendor="deepseek", binary="deepseek",
-        template="deepseek chat {prompt}", cost=0.25, quota=400,
+        name="deepseek", vendor="deepseek", binary="dsh",
+        template="dsh --profile headless {prompt}", cost=0.25, quota=400,
         mock_skill={"coding": 0.84, "review": 0.80, "research": 0.82,
                     "writing": 0.83, "quick": 0.95, "default": 0.84}),
 }
@@ -67,6 +73,22 @@ class Result:
     cost: float
     mock: bool
     error: str = ""
+    error_kind: str = ""  # auth | timeout | exit | empty | mock | ""
+
+
+_AUTH_PATTERNS = (
+    "not logged in", "please run /login", "401 unauthorized",
+    "authentication required", "authentication failed",
+    "please set an auth", "api key", "missing bearer",
+    "login required", "sign in",
+)
+
+
+def classify_error(text: str) -> str:
+    low = text.lower()
+    if any(p in low for p in _AUTH_PATTERNS):
+        return "auth"
+    return "exit"
 
 
 class Adapter:
@@ -108,22 +130,26 @@ class Adapter:
         start = time.monotonic()
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL,
                                   timeout=timeout_s)
             latency = time.monotonic() - start
             ok = proc.returncode == 0 and bool(proc.stdout.strip())
+            err = "" if ok else (proc.stderr.strip()[-500:]
+                                 or proc.stdout.strip()[-500:]
+                                 or f"exit {proc.returncode}")
             return Result(self.name, self.vendor, ok,
                           proc.stdout.strip(), latency, self.spec.cost,
-                          mock=False,
-                          error="" if ok else (proc.stderr.strip()[-500:]
-                                               or f"exit {proc.returncode}"))
+                          mock=False, error=err,
+                          error_kind="" if ok else classify_error(err))
         except subprocess.TimeoutExpired:
             return Result(self.name, self.vendor, False, "",
                           time.monotonic() - start, self.spec.cost,
-                          mock=False, error=f"timeout after {timeout_s}s")
+                          mock=False, error=f"timeout after {timeout_s}s",
+                          error_kind="timeout")
         except OSError as exc:  # binary vanished between check and exec
             return Result(self.name, self.vendor, False, "",
                           time.monotonic() - start, self.spec.cost,
-                          mock=False, error=str(exc))
+                          mock=False, error=str(exc), error_kind="exit")
 
     def _run_mock(self, prompt: str, task_type: str) -> Result:
         """Deterministic pseudo-random mock: same (seed, harness, prompt,
@@ -146,7 +172,8 @@ class Adapter:
             output = ""
         return Result(self.name, self.vendor, ok, output, latency,
                       self.spec.cost, mock=True,
-                      error="" if ok else "mock failure (simulated)")
+                      error="" if ok else "mock failure (simulated)",
+                      error_kind="" if ok else "mock")
 
 
 def build_adapters(mock: bool = False, seed: int = 0,
