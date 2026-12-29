@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "harness-relay"
+version = "0.1.0"
+description = "Quota-aware bandit router across AI agent harnesses (Claude Code / Codex / Antigravity / DeepSeek)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+harness-relay = "harness_relay.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["harness_relay*"]

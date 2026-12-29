@@ -1,0 +1,106 @@
+"""CLI: python -m harness_relay run "task" | stats | doctor"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+from .adapters import DEFAULT_SPECS, build_adapters
+from .ledger import Ledger
+from .relay import Relay
+from .router import Router
+
+DEFAULT_STATE_DIR = os.path.expanduser("~/.harness-relay")
+
+
+def _paths(state_dir: str) -> tuple[str, str]:
+    return (os.path.join(state_dir, "router-state.json"),
+            os.path.join(state_dir, "ledger.jsonl"))
+
+
+def cmd_doctor(args) -> int:
+    adapters = build_adapters()
+    for adapter in adapters.values():
+        info = adapter.doctor()
+        mark = "found" if info["found"] else "MISSING (mock fallback)"
+        print(f"{info['harness']:<12} vendor={info['vendor']:<10} "
+              f"binary={info['binary']:<9} {mark:<22} "
+              f"cmd={info['template']!r} quota={info['quota']}")
+    return 0
+
+
+def cmd_run(args) -> int:
+    state_path, ledger_path = _paths(args.state_dir)
+    adapters = build_adapters(mock=args.mock, seed=args.seed)
+    router = Router(DEFAULT_SPECS, state_path=state_path,
+                    policy=args.policy, seed=args.seed)
+    relay = Relay(adapters, router, Ledger(ledger_path),
+                  max_attempts=args.max_attempts)
+    outcome = relay.run(args.task, task_type=args.type)
+    mode = "mock" if args.mock else "live-or-mock-fallback"
+    print(f"[{mode}] task_type={outcome.task_type} ok={outcome.ok} "
+          f"executor={outcome.executor or '-'} "
+          f"reviewer={outcome.reviewer or '-'} "
+          f"attempts={outcome.attempts}")
+    for step in outcome.history:
+        print(" ", json.dumps(step, ensure_ascii=False))
+    if outcome.output:
+        print(outcome.output)
+    return 0 if outcome.ok else 1
+
+
+def cmd_stats(args) -> int:
+    state_path, ledger_path = _paths(args.state_dir)
+    stats = Ledger(ledger_path).stats()
+    if not stats:
+        print("ledger empty -- run a task first")
+    for name, row in stats.items():
+        print(f"{name:<12} calls={row['calls']:<4} "
+              f"win_rate={row['win_rate']:.2f} "
+              f"mean_latency={row['mean_latency_s']:.3f}s "
+              f"cost={row['total_cost']:.2f} "
+              f"mock_calls={row['mock_calls']}")
+    router = Router(DEFAULT_SPECS, state_path=state_path)
+    print("\nbandit arms (task_type / harness / n / mean_reward / quota_left):")
+    for row in router.table():
+        if row["n"]:
+            print(f"  {row['task_type']:<9} {row['harness']:<12} "
+                  f"n={row['n']:<4} mean_reward={row['mean_reward']:.3f} "
+                  f"quota_left={row['quota_remaining']}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="harness-relay", description=
+        "Quota-aware router across AI agent harnesses "
+        "(Claude Code / Codex / Antigravity / DeepSeek).")
+    parser.add_argument("--state-dir", default=DEFAULT_STATE_DIR,
+                        help="where router state + ledger live")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="run one task through the relay")
+    run.add_argument("task")
+    run.add_argument("--type", default=None,
+                     choices=["coding", "review", "research", "writing",
+                              "quick"])
+    run.add_argument("--mock", action="store_true",
+                     help="force mock adapters (no real CLI calls)")
+    run.add_argument("--policy", default="ucb",
+                     choices=["ucb", "epsilon"])
+    run.add_argument("--seed", type=int, default=0)
+    run.add_argument("--max-attempts", type=int, default=3)
+    run.set_defaults(func=cmd_run)
+
+    stats = sub.add_parser("stats", help="win rates + bandit state")
+    stats.set_defaults(func=cmd_stats)
+
+    doctor = sub.add_parser("doctor", help="detect installed harness CLIs")
+    doctor.set_defaults(func=cmd_doctor)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

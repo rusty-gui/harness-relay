@@ -1,0 +1,119 @@
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from harness_relay.adapters import DEFAULT_SPECS, HarnessSpec, build_adapters
+from harness_relay.ledger import Ledger
+from harness_relay.relay import Relay
+from harness_relay.router import Router, classify, reward
+
+
+def make_relay(tmp, seed=1, specs=None):
+    specs = specs or DEFAULT_SPECS
+    adapters = build_adapters(mock=True, seed=seed, specs=specs)
+    router = Router(specs, state_path=os.path.join(tmp, "state.json"),
+                    seed=seed)
+    ledger = Ledger(os.path.join(tmp, "ledger.jsonl"))
+    return Relay(adapters, router, ledger), router, ledger
+
+
+class TestClassify(unittest.TestCase):
+    def test_types(self):
+        self.assertEqual(classify("fix the bug in this function"), "coding")
+        self.assertEqual(classify("审查这段代码"), "review")
+        self.assertEqual(classify("调研文献并对比"), "research")
+        self.assertEqual(classify("write an essay"), "writing")
+        self.assertEqual(classify("hello there"), "quick")
+
+
+class TestBanditLearning(unittest.TestCase):
+    def test_learns_better_arm(self):
+        router = Router(DEFAULT_SPECS, seed=0)
+        # codex always succeeds fast/cheap, claude always fails.
+        for _ in range(30):
+            router.record("coding", "codex", True, 1.0, 0.9)
+            router.record("coding", "claude", False, 1.0, 1.0)
+            router.record("coding", "antigravity", True, 300.0, 0.7)
+            router.record("coding", "deepseek", True, 300.0, 0.25)
+        picks = [router.select("coding") for _ in range(20)]
+        self.assertGreater(picks.count("codex"), 15)
+
+    def test_reward_ordering(self):
+        self.assertGreater(reward(True, 1, 0.25), reward(True, 500, 2.0))
+        self.assertGreater(reward(True, 500, 2.0), reward(False, 1, 0.25))
+
+    def test_state_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "s.json")
+            Router(DEFAULT_SPECS, state_path=path).record(
+                "quick", "deepseek", True, 1.0, 0.25)
+            again = Router(DEFAULT_SPECS, state_path=path)
+            row = [r for r in again.table()
+                   if r["harness"] == "deepseek" and r["n"]][0]
+            self.assertEqual(row["n"], 1)
+
+
+class TestQuotaFailover(unittest.TestCase):
+    def test_exhausted_quota_fails_over_and_resets(self):
+        now = [1000.0]
+        specs = dict(DEFAULT_SPECS)
+        specs["claude"] = HarnessSpec(
+            "claude", "anthropic", "claude", "claude -p {prompt}",
+            quota=1, quota_window_s=100.0)
+        router = Router(specs, clock=lambda: now[0])
+        for _ in range(50):  # make claude the favourite
+            router.record("coding", "claude", True, 0.1, 0.1)
+            for other in ("codex", "antigravity", "deepseek"):
+                router.record("coding", other, False, 0.1, 0.1)
+        self.assertEqual(router.select("coding"), "claude")
+        router.consume_quota("claude")
+        self.assertEqual(router.quota_remaining("claude"), 0)
+        self.assertNotEqual(router.select("coding"), "claude")
+        self.assertEqual(router.quota_reset_at("claude"), 1100.0)
+        now[0] = 1101.0  # window rolls over
+        self.assertEqual(router.quota_remaining("claude"), 1)
+        self.assertEqual(router.select("coding"), "claude")
+
+
+class TestRelayPipeline(unittest.TestCase):
+    def test_mock_full_flow_write_review_separation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            relay, router, ledger = make_relay(tmp, seed=3)
+            outcome = None
+            for i in range(10):  # mock may reject; at least one passes
+                outcome = relay.run(f"fix bug number {i} in the parser")
+                if outcome.ok:
+                    break
+            self.assertTrue(outcome.ok)
+            self.assertNotEqual(
+                DEFAULT_SPECS[outcome.executor].vendor,
+                DEFAULT_SPECS[outcome.reviewer].vendor)
+            stats = ledger.stats()
+            self.assertTrue(stats)
+            self.assertTrue(all(r["mock_calls"] == r["calls"]
+                                for r in stats.values()))
+
+    def test_retry_switches_harness_on_failure(self):
+        # Executor that always fails in mock, others succeed.
+        specs = dict(DEFAULT_SPECS)
+        specs["claude"] = HarnessSpec(
+            "claude", "anthropic", "claude", "claude -p {prompt}",
+            mock_skill={"default": 0.0, "coding": 0.0, "review": 0.0})
+        with tempfile.TemporaryDirectory() as tmp:
+            relay, router, _ = make_relay(tmp, seed=5, specs=specs)
+            for _ in range(50):  # router loves claude for coding
+                router.record("coding", "claude", True, 0.1, 0.1)
+                for other in ("codex", "antigravity", "deepseek"):
+                    router.record("coding", other, False, 0.1, 0.1)
+            outcome = relay.run("implement the parser fix")
+            executors = [h["executor"] for h in outcome.history
+                         if "executor" in h]
+            self.assertEqual(executors[0], "claude")
+            self.assertGreater(len(set(executors)), 1)  # switched
+
+
+if __name__ == "__main__":
+    unittest.main()
